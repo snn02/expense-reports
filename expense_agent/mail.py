@@ -1,0 +1,84 @@
+"""SMTP с TLS и именованными учётными данными из окружения процесса."""
+
+from email.headerregistry import Address
+from email.message import EmailMessage
+import mimetypes
+import os
+import re
+import smtplib
+import ssl
+
+
+def smtp_credentials(name):
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]*", name):
+        raise ValueError("Укажите имя учётных данных в smtp.credential_name, например EXPENSE_REPORTS_SMTP.")
+    username = os.environ.get(f"{name}_USERNAME")
+    password = os.environ.get(f"{name}_PASSWORD")
+    if not username or not password:
+        raise ValueError(f"Загрузите учётные данные в окружение агента: {name}_USERNAME и {name}_PASSWORD.")
+    return valid_address(username), password
+
+
+def valid_address(value):
+    if not isinstance(value, str) or not value or any(c.isspace() or c in ",;<>" for c in value):
+        raise ValueError("Укажите один почтовый адрес без имени.")
+    try:
+        address = Address(addr_spec=value)
+        if not address.username or not address.domain or "." not in address.domain:
+            raise ValueError()
+    except (ValueError, TypeError):
+        raise ValueError("Некорректный почтовый адрес.") from None
+    return value
+
+
+def build_message(draft, folder, account):
+    message = EmailMessage()
+    message["From"] = valid_address(account)
+    message["To"] = valid_address(draft["to"])
+    message["Subject"] = draft["subject"]
+    message["Message-ID"] = f"<{draft['report_id']}@{account.rsplit('@', 1)[1]}>"
+    message.set_content(draft["body"])
+    for name in draft["attachments"]:
+        mime_type, encoding = mimetypes.guess_type(name)
+        if not mime_type or encoding:
+            mime_type = "application/octet-stream"
+        main_type, subtype = mime_type.split("/", 1)
+        message.add_attachment((folder / name).read_bytes(), main_type, subtype, filename=name)
+    return message
+
+
+class MailNotSent(RuntimeError):
+    """SMTP-сервер не принял письмо."""
+
+
+class MailUncertain(RuntimeError):
+    """Соединение прервалось в момент передачи письма."""
+
+
+def send_message(message, settings, account, password):
+    try:
+        client = smtplib.SMTP_SSL(
+            settings["server"], settings["port"], timeout=30, context=ssl.create_default_context(),
+        )
+    except (OSError, smtplib.SMTPException):
+        raise MailNotSent("Не удалось установить SMTP-соединение.") from None
+    try:
+        try:
+            client.login(account, password)
+        except (OSError, smtplib.SMTPException):
+            raise MailNotSent("Не удалось войти на SMTP-сервер. Проверьте конфигурацию и учётные данные.") from None
+        try:
+            refused = client.send_message(message, from_addr=account, to_addrs=[str(message["To"])])
+        except (smtplib.SMTPSenderRefused, smtplib.SMTPRecipientsRefused, smtplib.SMTPDataError,
+                smtplib.SMTPNotSupportedError, smtplib.SMTPHeloError):
+            raise MailNotSent("SMTP-сервер отклонил письмо.") from None
+        except (OSError, smtplib.SMTPException):
+            raise MailUncertain("SMTP не подтвердил результат. Проверьте письмо у получателя перед повтором.") from None
+        if refused:
+            raise MailNotSent("SMTP-сервер отклонил получателя.")
+    finally:
+        # Принятие ответа на DATA уже известно, даже если закрытие сокета даст сбой.
+        try:
+            client.close()
+        except OSError:
+            pass

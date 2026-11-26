@@ -1,0 +1,31 @@
+name: Windows CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.x']
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          check-latest: true
+      - name: Check local installation
+        shell: powershell
+        run: |
+          .\install.ps1 -Mode local
+          python -m expense_agent list
+      - name: Run regression tests
+        run: python -B -m unittest discover -s tests -v

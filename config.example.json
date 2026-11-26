@@ -1,0 +1,9 @@
+{
+  "mode": null,
+  "google_folder_url": "",
+  "smtp": {
+    "server": "",
+    "port": 465,
+    "credential_name": "EXPENSE_REPORTS_SMTP"
+  }
+}
