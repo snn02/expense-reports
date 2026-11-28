@@ -1,0 +1,26 @@
+name: Предложить улучшение
+description: Опишите, какую задачу можно упростить и какого результата вы хотите.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Задачи видны всем. Для примеров используйте вымышленные расходы и документы.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Какую задачу вы хотите упростить?
+      description: Расскажите, как вы решаете её сейчас и что мешает.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Что должно измениться?
+      description: Опишите, как должен работать агент и какой результат вы хотите получить.
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Пример использования
+      description: При желании приведите пример запроса к агенту и желаемого ответа.

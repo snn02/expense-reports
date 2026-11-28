@@ -1,0 +1,39 @@
+name: Сообщить об ошибке
+description: Опишите сбой и шаги, на которых его можно повторить.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Задачи видны всем. Используйте тестовые данные. Уберите из текста личные данные,
+        пароли, токены и закрытые ссылки. Не прикладывайте чеки, отчёты или конфигурацию.
+  - type: textarea
+    id: actual
+    attributes:
+      label: Что произошло?
+      description: Укажите, на каком действии возникла проблема и что вы увидели.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Какой результат вы ожидали?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Как повторить ошибку?
+      description: Перечислите шаги и приведите команду или фразу для агента с тестовыми данными.
+    validations:
+      required: true
+  - type: textarea
+    id: error
+    attributes:
+      label: Сообщение об ошибке
+      description: Если сообщение есть, вставьте короткий фрагмент без личных данных и секретов.
+      render: text
+  - type: input
+    id: environment
+    attributes:
+      label: Версия агента и среда
+      placeholder: Например, v0.3.0, Codex на Windows, режим Google
