@@ -130,8 +130,7 @@ def write_sheet(sheet, rows, total, template):
     for field, header, footer in zip(template.fields, template.headers, template.totals):
         label_width = max(len(header), len(footer) if footer != "{total}" else 0) + 2
         widths.append(max(FIELD_WIDTHS[field], min(label_width, 62)))
-    # The report schema has at most six columns.
-    columns = "ABCDEF"[:len(widths)]
+    columns = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[:len(widths)]
     last_row = len(rows) + 5
     write(XML_HEADER + f'''<worksheet xmlns="{SPREADSHEET_NS}">
 <sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>

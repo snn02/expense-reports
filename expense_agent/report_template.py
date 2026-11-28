@@ -6,7 +6,8 @@ from .mdtable import split_cells
 
 
 TEMPLATE_PATH = Path(__file__).resolve().parent.parent / "templates" / "expense-report.md"
-FIELD_WIDTHS = {"number": 6, "date": 14, "description": 47, "project": 21, "amount": 17, "proof": 62}
+FIELD_WIDTHS = {"number": 6, "date": 14, "description": 47, "project": 21, "amount": 17, "proof": 62,
+                "proof_group": 27}
 REQUIRED_FIELDS = {"date", "description", "amount", "proof"}
 CELL_LIMIT = 32767
 
@@ -54,7 +55,8 @@ def load_template(caption_values):
         raise invalid("после названий колонок нужна строка-разделитель Markdown.")
     fields = [cell[1:-1] for cell in detail]
     if any(cell != f"{{{field}}}" or field not in FIELD_WIDTHS for cell, field in zip(detail, fields)):
-        raise invalid("в строке расхода укажите поля {number}, {date}, {description}, {project}, {amount}, {proof}.")
+        allowed = ", ".join(f"{{{field}}}" for field in FIELD_WIDTHS)
+        raise invalid(f"в строке расхода укажите поля {allowed}.")
     if len(set(fields)) != len(fields):
         raise invalid("каждое поле в строке расхода можно использовать один раз.")
     if not REQUIRED_FIELDS.issubset(fields):

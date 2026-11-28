@@ -1,5 +1,6 @@
 """SMTP с TLS и именованными учётными данными из окружения процесса."""
 
+from email.errors import HeaderParseError
 from email.headerregistry import Address
 from email.message import EmailMessage
 import mimetypes
@@ -7,6 +8,15 @@ import os
 import re
 import smtplib
 import ssl
+
+
+def validate_settings(settings):
+    server = settings.get("server") if isinstance(settings, dict) else None
+    if not isinstance(server, str) or not server.strip():
+        raise ValueError("Укажите адрес SMTP-сервера в smtp.server.")
+    port = settings.get("port")
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("Укажите порт SMTP от 1 до 65535 в smtp.port.")
 
 
 def smtp_credentials(name):
@@ -24,9 +34,9 @@ def valid_address(value):
         raise ValueError("Укажите один почтовый адрес без имени.")
     try:
         address = Address(addr_spec=value)
-        if not address.username or not address.domain or "." not in address.domain:
+        if not address.username or "." not in address.domain or address.addr_spec != value:
             raise ValueError()
-    except (ValueError, TypeError):
+    except (HeaderParseError, ValueError, TypeError):
         raise ValueError("Некорректный почтовый адрес.") from None
     return value
 

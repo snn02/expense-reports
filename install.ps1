@@ -22,7 +22,7 @@ Write-Host 'Агент авансовых отчётов'
 
 if (-not $Mode) {
     Write-Host '  1 — хранить расходы и чеки на компьютере.'
-    Write-Host '  2 — синхронизировать расходы и чеки с папкой Google Drive.'
+    Write-Host '  2 — синхронизировать реестр и чеки через папку Google Drive.'
     do {
         $selection = Read-Host 'Выберите режим [1/2]'
         if ($null -eq $selection) { throw 'Ввод прерван. Запустите установщик и выберите режим.' }

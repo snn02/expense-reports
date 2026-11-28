@@ -13,9 +13,10 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
-EXPENSE_ID = re.compile(r"[0-9a-f]{32}")
+SHORT_EXPENSE_ID_LENGTH = 12
+EXPENSE_ID = re.compile(rf"[0-9a-f]{{{SHORT_EXPENSE_ID_LENGTH}}}(?:[0-9a-f]{{20}})?")
 REPORT_ID = re.compile(r"AO-\d{8}-[0-9a-f]{8}")
-RECEIPT_NAME = re.compile(r"[0-9a-f]{32}__[0-9a-f]{8}__[\w.-]+", re.UNICODE)
+RECEIPT_NAME = re.compile(EXPENSE_ID.pattern + r"__[0-9a-f]{8}__[\w.-]+")
 SHARED_FILES = {
     "receipts": RECEIPT_NAME,
     "expenses": re.compile(EXPENSE_ID.pattern + r"\.json"),
@@ -23,6 +24,15 @@ SHARED_FILES = {
 }
 MISSING_PROOF = "Подтверждение отсутствует"
 EXPENSE_REGISTER = "expenses.yaml"
+PROOF_LABELS = {
+    "fiscal": "Фискальный чек",
+    "stamped_ru_invoice": "Накладная на русском с печатью",
+    "review": "Нужна проверка",
+    "foreign": "Иностранный документ",
+    "missing": "Нет подтверждения",
+}
+ACCEPTED_PROOF = {"fiscal", "stamped_ru_invoice"}
+PROOF_GROUPS = ("Подходит по правилу", "Нужна проверка", "Не подходит по правилу")
 
 
 def moscow_now():
@@ -130,12 +140,43 @@ def parse_expense(record, expense_id):
     if not isinstance(record, dict) or record.get("id") != expense_id:
         raise ValueError("Идентификатор расхода не совпадает с именем файла.")
     try:
-        return make_expense(
+        expense = make_expense(
             expense_id, record["date"], record["amount"], record["description"],
             record.get("project"), record.get("url"),
         )
+        return {**expense, **proof_metadata(expense_id, record.get("receipt_files", []), record.get("proof_kind"))}
     except (KeyError, TypeError, AttributeError) as exc:
         raise ValueError(f"Некорректные поля расхода {expense_id}: {exc}") from exc
+
+
+def proof_metadata(expense_id, files, kind=None):
+    if not isinstance(files, list) or any(
+        not isinstance(name, str) or not RECEIPT_NAME.fullmatch(name) or not name.startswith(f"{expense_id}__")
+        for name in files
+    ):
+        raise ValueError(f"Файлы подтверждения должны относиться к расходу {expense_id}.")
+    if len({name.casefold() for name in files}) != len(files):
+        raise ValueError(f"В расходе {expense_id} повторяется имя файла подтверждения.")
+    kind = kind if kind is not None else "review" if files else "missing"
+    if kind not in PROOF_LABELS or bool(files) == (kind == "missing"):
+        raise ValueError("Вид подтверждения должен соответствовать наличию приложенных файлов.")
+    return {"receipt_files": sorted(files), "proof_kind": kind}
+
+
+def proof_group(kind):
+    if kind in ACCEPTED_PROOF:
+        return 0
+    if kind == "review":
+        return 1
+    return 2
+
+
+def effective_proof_kind(expense, sources):
+    if not sources:
+        return "missing"
+    if {name.casefold() for name in expense.get("receipt_files", [])} - {path.name.casefold() for path in sources}:
+        return "review"
+    return expense.get("proof_kind") or "review"
 
 
 def yaml_library():
@@ -198,9 +239,35 @@ def write_expense_records(data, records, *, commit=os.replace):
 
 
 def load_expenses(data):
-    records = read_expense_records(data)
-    return sorted((parse_expense(record, expense_id) for expense_id, record in records.items()),
+    records = read_expense_records(data, validate_fields=False)
+    return sorted((with_receipt_files(data, parse_expense(record, expense_id)) for expense_id, record in records.items()),
                   key=lambda item: (item["date"], item["id"]))
+
+
+def with_receipt_files(data, record, *, kind=None):
+    names = (path.name for path in evidence_files(data, record["id"]))
+    return with_receipt_names(record, names, kind=kind)
+
+
+def with_receipt_names(record, names, *, kind=None):
+    expense_id = record["id"]
+    stored = record.get("receipt_files", [])
+    files = {name.casefold(): name for name in stored}
+    files.update((name.casefold(), name) for name in names)
+    if kind is None:
+        kind = record.get("proof_kind")
+        if len(files) > len(stored) and kind not in ACCEPTED_PROOF:
+            kind = "review"
+    return {**record, **proof_metadata(expense_id, list(files.values()), kind)}
+
+
+def migrate_register(data):
+    records = read_expense_records(data)
+    updated = {expense_id: with_receipt_files(data, record) for expense_id, record in records.items()}
+    register = data / EXPENSE_REGISTER
+    if updated != records or not register.exists():
+        write_expense_records(data, updated)
+    return {"register": str(register), "expenses": len(updated)}
 
 
 def parse_sent(manifest, report_id):
@@ -227,7 +294,7 @@ def load_reported(data):
 
 
 def safe_stem(text, limit=55):
-    return re.sub(r"[^\w-]+", "_", text, flags=re.UNICODE).strip("_.-")[:limit].rstrip("_.-") or "подтверждение"
+    return re.sub(r"[^\w-]+", "_", text).strip("_.-")[:limit].rstrip("_.-") or "подтверждение"
 
 
 def evidence_files(data, expense_id):

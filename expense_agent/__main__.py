@@ -7,12 +7,11 @@ from pathlib import Path
 import re
 import sys
 import tempfile
-from urllib.error import URLError
 from urllib.parse import unquote, urlsplit
 from urllib.request import Request, urlopen
 import uuid
 
-from . import mail, report, storage, synchronization
+from . import google_sheets, mail, report, storage, synchronization
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -36,6 +35,11 @@ def arguments():
     attach = commands.add_parser("attach", help="добавить подтверждение к расходу")
     attach.add_argument("id")
     attach.add_argument("--file", type=Path, action="append", required=True)
+    classify = commands.add_parser("classify", help="указать вид уже приложенного подтверждения")
+    classify.add_argument("id")
+    for command in (add, attach, classify):
+        command.add_argument("--proof-kind", choices=[kind for kind in storage.PROOF_LABELS if kind != "missing"],
+                             required=command is classify)
     listing = commands.add_parser("list", help="показать расходы без отправленного АО")
     listing.add_argument("--all", action="store_true")
     prepare = commands.add_parser("prepare", help="сформировать .xlsx и черновик письма")
@@ -46,8 +50,8 @@ def arguments():
     prepare.add_argument("--until", dest="end", type=date.fromisoformat)
     prepare.add_argument("--include-missing", action="store_true")
     prepare.add_argument("--to")
-    for name in ("preview", "send"):
-        command = commands.add_parser(name)
+    for name, help_text in (("preview", "показать черновик письма"), ("send", "отправить подтверждённый отчёт")):
+        command = commands.add_parser(name, help=help_text)
         command.add_argument("report_id")
         if name == "preview":
             command.add_argument("--to", help="указать адрес в черновике")
@@ -56,12 +60,13 @@ def arguments():
     resolve = commands.add_parser("resolve-send", help="зафиксировать проверенный вручную результат SMTP")
     resolve.add_argument("report_id")
     resolve.add_argument("outcome", choices=("accepted", "not-sent"))
-    sync = commands.add_parser("sync", help="сверить локальное хранилище и Google Drive")
+    sync = commands.add_parser("sync", help="сверить локальный реестр и Google Таблицу")
+    sync.add_argument("--legacy-drive", action="store_true", help="импортировать прежние JSON, оставляя файлы Drive без изменений")
     sync.add_argument("--snapshot", type=Path, metavar="DIR", help="локальный снимок, полученный через коннектор")
     sync.add_argument("--apply", metavar="PLAN_ID", help="применить согласованный план сверки")
     sync.add_argument("--use-local", metavar="PATH", action="append", default=[], help="выбрать локальную версию конфликта")
-    sync.add_argument("--use-google", metavar="PATH", action="append", default=[], help="выбрать версию конфликта из Google Drive")
-    commands.add_parser("migrate", help="перенести локальные записи в expenses.yaml")
+    sync.add_argument("--use-google", metavar="PATH", action="append", default=[], help="выбрать версию из Google")
+    commands.add_parser("migrate", help="подготовить expenses.yaml и обновить ссылки на файлы")
     args = parser.parse_args()
     if args.command == "sync" and not args.apply and (args.use_local or args.use_google):
         sync.error("--use-local и --use-google требуют --apply PLAN_ID")
@@ -95,19 +100,27 @@ def download_receipt(data, expense_id, url):
             return storage.add_evidence(data, expense_id, path)
 
 
+def configured_folder(config):
+    url = config.get("google_folder_url")
+    return GOOGLE_FOLDER_URL.fullmatch(url) if isinstance(url, str) else None
+
+
 def sync_command(data, config, request):
     if config["mode"] == "local":
         return {"mode": "local", "status": "not_configured"}
-    folder = GOOGLE_FOLDER_URL.fullmatch(config.get("google_folder_url") or "")
-    if config["mode"] != "google" or not folder:
+    folder = configured_folder(config)
+    if not folder:
         return {"mode": "google", "status": "not_configured", "warning": "Укажите ссылку на папку в google_folder_url."}
+    targets = {"mode": "google", "backend": "legacy_drive" if request.legacy_drive else "sheets",
+               "folder_id": folder[1], "folder_url": folder[0]}
+    if not request.legacy_drive:
+        targets.update(spreadsheet_name=google_sheets.TITLE, tabs=google_sheets.TABS)
     if request.snapshot is None:
-        return {"mode": "google", "status": "connector_required", "folder_id": folder[1],
-                "folder_url": f"https://drive.google.com/drive/folders/{folder[1]}"}
+        return {**targets, "status": "connector_required"}
     cloud = request.snapshot.resolve()
     if cloud == data or data in cloud.parents or cloud in data.parents:
         raise ValueError("Поместите временный снимок коннектора за пределами data/.")
-    plan = synchronization.SyncPlan(data, cloud, folder[1])
+    plan = synchronization.SyncPlan(data, cloud, folder[1], spreadsheet=not request.legacy_drive)
     review = {"mode": "google", **plan.review()}
     if not request.apply:
         return review
@@ -124,8 +137,7 @@ def sync_command(data, config, request):
     return {"mode": "google", **plan.apply(review, choices)}
 
 
-def pending_sends(data):
-    sent = storage.load_reported(data)
+def pending_sends(data, sent):
     pending = {}
     for state in (data / "reports").glob("*/sending.json"):
         if not storage.REPORT_ID.fullmatch(state.parent.name):
@@ -138,34 +150,40 @@ def pending_sends(data):
 
 
 def record_command(args, data):
+    records = storage.read_expense_records(data)
     if args.command == "add":
-        records = storage.read_expense_records(data)
-        expense_id = uuid.uuid4().hex
+        expense_id = uuid.uuid4().hex[:storage.SHORT_EXPENSE_ID_LENGTH]
+        while expense_id in records:
+            expense_id = uuid.uuid4().hex[:storage.SHORT_EXPENSE_ID_LENGTH]
         record = storage.make_expense(expense_id, args.date, args.amount, args.description, args.project, args.url)
         if args.download and not args.url:
             raise ValueError("Для скачивания укажите --url.")
     else:
-        records = {item["id"]: item for item in storage.load_expenses(data)}
         if args.id not in records:
             raise ValueError("Расход не найден. Возьмите его идентификатор из списка.")
         expense_id = args.id
         record = records[expense_id]
     warnings = []
+    before = set(storage.evidence_files(data, expense_id))
     try:
-        for path in args.file:
+        for path in getattr(args, "file", ()):
             storage.add_evidence(data, expense_id, path.resolve())
-        if args.command == "add":
-            if args.download:
-                try:
-                    download_receipt(data, expense_id, args.url)
-                except (OSError, URLError, ValueError) as exc:
-                    warnings.append(f"Чек по ссылке не сохранён. {exc}")
-            records[expense_id] = record
-            storage.write_expense_records(data, records)
+        if args.command == "add" and args.download:
+            try:
+                download_receipt(data, expense_id, args.url)
+            except (OSError, ValueError) as exc:
+                warnings.append(f"Чек по ссылке не сохранён. {exc}")
+        kind = args.proof_kind
+        if kind and not storage.evidence_files(data, expense_id):
+            if not warnings:
+                raise ValueError("Сначала приложите или синхронизируйте файл подтверждения.")
+            kind = None
+        record = storage.with_receipt_files(data, record, kind=kind)
+        records[expense_id] = record
+        storage.write_expense_records(data, records)
     except Exception:
-        if args.command == "add":
-            for path in storage.evidence_files(data, expense_id):
-                path.unlink(missing_ok=True)
+        for path in set(storage.evidence_files(data, expense_id)) - before:
+            path.unlink(missing_ok=True)
         raise
     return {**record, "receipts": [p.name for p in storage.evidence_files(data, expense_id)], "warnings": warnings}
 
@@ -188,7 +206,7 @@ def prepare_command(args, data, expenses, reported, pending):
     ]
     result = report.prepare(data, records, args.to, args.include_missing, start, end)
     if result["report_id"]:
-        result["draft"] = public_draft(storage.read_json(Path(result["folder"]) / "draft.json"))
+        result["draft"] = public_draft(result["draft"])
     return result
 
 
@@ -205,7 +223,7 @@ def write_sent(data, draft):
     return manifest
 
 
-def report_command(args, data, config, expenses, reported, pending):
+def report_command(args, data, config):
     if not storage.REPORT_ID.fullmatch(args.report_id):
         raise ValueError("Укажите номер АО из черновика.")
     folder = data / "reports" / args.report_id
@@ -215,7 +233,10 @@ def report_command(args, data, config, expenses, reported, pending):
     draft = storage.read_json(path)
     if draft["report_id"] != args.report_id:
         raise ValueError("Номер черновика не совпадает с папкой отчёта.")
-    already_sent = (data / "sent" / f"{args.report_id}.json").is_file()
+    sent_path = data / "sent" / f"{args.report_id}.json"
+    already_sent = sent_path.is_file()
+    if already_sent:
+        storage.parse_sent(storage.read_json(sent_path), args.report_id)
     sending = folder / "sending.json"
     if args.command == "preview":
         if args.to:
@@ -227,27 +248,31 @@ def report_command(args, data, config, expenses, reported, pending):
                 "requires_smtp_review": sending.exists() and not already_sent}
     if already_sent:
         return {"report_id": args.report_id, "sent": True, "already_sent": True}
+    if args.command == "resolve-send":
+        if not sending.is_file():
+            raise ValueError("Нет попытки отправки, требующей проверки.")
+        if args.outcome == "not-sent":
+            sending.unlink()
+            return {"report_id": args.report_id, "sent": False}
+    elif sending.exists():
+        raise ValueError("Предыдущая попытка не подтверждена. Проверьте письмо у получателя и используйте resolve-send.")
+    reported = storage.load_reported(data)
+    pending = pending_sends(data, reported)
     for expense_id in draft["expense_ids"]:
         if expense_id in reported or (expense_id in pending and pending[expense_id] != args.report_id):
             raise ValueError("Часть расходов уже вошла в письмо или ожидает проверки SMTP. Подготовьте новый АО.")
     if args.command == "resolve-send":
-        if not sending.is_file():
-            raise ValueError("Нет попытки отправки, требующей проверки.")
-        if args.outcome == "accepted":
-            result = {**write_sent(data, draft), "sent": True}
-        else:
-            result = {"report_id": args.report_id, "sent": False}
-        sending.unlink(missing_ok=True)
+        result = {**write_sent(data, draft), "sent": True}
+        sending.unlink()
         return result
-    if sending.exists():
-        raise ValueError("Предыдущая попытка не подтверждена. Проверьте письмо у получателя и используйте resolve-send.")
     if not draft["to"]:
         raise ValueError("Для отправки сначала укажите адрес получателя в черновике.")
-    report.check_sources(data, draft, expenses)
+    report.check_sources(data, draft, storage.load_expenses(data))
     for name in draft["attachments"]:
         if Path(name).name != name or storage.file_hash(folder / name) != draft["attachment_hashes"][name]:
             raise ValueError("Вложения изменились. Подготовьте отчёт заново.")
-    settings = config["smtp"]
+    settings = config.get("smtp")
+    mail.validate_settings(settings)
     account, password = mail.smtp_credentials(settings.get("credential_name"))
     message = mail.build_message(draft, folder, account)
     storage.write_json(sending, {"attempted_at": storage.moscow_now().isoformat(timespec="seconds")})
@@ -261,14 +286,26 @@ def report_command(args, data, config, expenses, reported, pending):
     return result
 
 
+def read_config(path):
+    config = storage.read_json(path)
+    if not isinstance(config, dict):
+        raise ValueError("Файл конфигурации должен содержать JSON-объект.")
+    return config
+
+
 def setup_status(path):
-    config = storage.read_json(path) if path.is_file() else {}
+    config = read_config(path) if path.is_file() else {}
     mode = config.get("mode")
-    if config.get("setup_pending") is True or mode not in {"local", "google"}:
-        return {"status": "setup_required"}
-    if mode == "google" and not GOOGLE_FOLDER_URL.fullmatch(config.get("google_folder_url") or ""):
-        return {"status": "setup_required", "mode": "google"}
-    return {"status": "configured", "mode": mode}
+    folder = configured_folder(config)
+    result = {"status": "setup_required"}
+    if folder:
+        result["folder_url"] = folder[0]
+    if config.get("setup_pending") is True or mode not in ("local", "google"):
+        return result
+    result["mode"] = mode
+    if mode == "local" or folder:
+        result["status"] = "configured"
+    return result
 
 
 def run(args):
@@ -276,37 +313,37 @@ def run(args):
         return setup_status(args.config)
     if not args.config.is_file():
         raise ValueError("Запустите install.ps1, чтобы выбрать режим и создать config.local.json.")
-    config = storage.read_json(args.config)
+    config = read_config(args.config)
+    if config.get("mode") not in ("local", "google"):
+        raise ValueError("Выберите режим работы через install.ps1.")
     data = args.config.resolve().parent / "data"
     with storage.project_lock(data):
         if args.command == "sync":
             return sync_command(data, config, args)
         if args.command == "migrate":
-            records = storage.read_expense_records(data)
-            register = data / storage.EXPENSE_REGISTER
-            if not register.exists():
-                storage.write_expense_records(data, records)
-            return {"register": str(register), "expenses": len(records)}
-        if args.command in {"add", "attach"}:
+            return storage.migrate_register(data)
+        if args.command in {"add", "attach", "classify"}:
             result = record_command(args, data)
-        else:
+        elif args.command in {"list", "prepare"}:
             expenses = storage.load_expenses(data)
             reported = storage.load_reported(data)
-            pending = pending_sends(data)
+            pending = pending_sends(data, reported)
             if args.command == "list":
                 rows = []
                 for entry in expenses:
                     expense_id = entry["id"]
                     if expense_id in reported and not args.all:
                         continue
-                    receipts = [name.name.split("__", 2)[2] for name in storage.evidence_files(data, expense_id)]
-                    rows.append({**entry, "receipts": receipts, "report_id": reported.get(expense_id),
+                    sources = storage.evidence_files(data, expense_id)
+                    receipts = [path.name.split("__", 2)[2] for path in sources]
+                    rows.append({**entry, "receipts": receipts, "proof_kind": storage.effective_proof_kind(entry, sources),
+                                 "report_id": reported.get(expense_id),
                                  "pending_smtp_review": pending.get(expense_id)})
                 result = {"expenses": rows, "total": f"{sum((Decimal(e['amount']) for e in rows), Decimal(0)):.2f}"}
-            elif args.command == "prepare":
-                result = prepare_command(args, data, expenses, reported, pending)
             else:
-                result = report_command(args, data, config, expenses, reported, pending)
+                result = prepare_command(args, data, expenses, reported, pending)
+        else:
+            result = report_command(args, data, config)
         return {**result, "storage": {"mode": config["mode"]}}
 
 
