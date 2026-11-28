@@ -476,6 +476,78 @@ class ExpenseAgentTests(unittest.TestCase):
         smtp.assert_not_called()
         self.assertFalse(self.run_cli("preview", draft["report_id"])["requires_smtp_review"])
 
+    def test_windows_credentials_are_read_only_for_the_first_confirmed_send(self):
+        config = storage.read_json(self.config)
+        config["smtp"]["credential_source"] = "windows"
+        storage.write_json(self.config, config)
+        smtp = self.smtp()
+        with patch.object(mail, "read_windows_credential", return_value=("windows@example.test", "test-secret")) as read:
+            self.add_expense()
+            draft = self.prepare()
+            self.run_cli("preview", draft["report_id"])
+            read.assert_not_called()
+            self.assertTrue(self.send(draft)["sent"])
+            self.assertTrue(self.send(draft)["already_sent"])
+
+        read.assert_called_once_with("TEST_EXPENSE_SMTP")
+        smtp.assert_called_once()
+        self.assertEqual(smtp.call_args.args[2:], ("windows@example.test", "test-secret"))
+
+    def test_windows_credential_failure_does_not_use_env_or_create_a_pending_send(self):
+        self.add_expense()
+        draft = self.prepare()
+        config = storage.read_json(self.config)
+        config["smtp"]["credential_source"] = "windows"
+        storage.write_json(self.config, config)
+        smtp = self.smtp()
+
+        with patch.object(mail, "read_windows_credential", side_effect=ValueError("Запись Windows не найдена")):
+            with self.assertRaisesRegex(ValueError, "Запись Windows не найдена"):
+                self.send(draft)
+
+        smtp.assert_not_called()
+        self.assertFalse(self.run_cli("preview", draft["report_id"])["requires_smtp_review"])
+
+    def test_explicit_environment_credentials_still_work(self):
+        self.add_expense()
+        draft = self.prepare()
+        config = storage.read_json(self.config)
+        config["smtp"]["credential_source"] = "env"
+        storage.write_json(self.config, config)
+        smtp = self.smtp()
+
+        self.assertTrue(self.send(draft)["sent"])
+        self.assertEqual(smtp.call_args.args[2:], ("sender@example.test", "dummy"))
+
+    def test_unknown_credential_source_is_rejected(self):
+        self.add_expense()
+        draft = self.prepare()
+        config = storage.read_json(self.config)
+        config["smtp"]["credential_source"] = "other"
+        storage.write_json(self.config, config)
+        smtp = self.smtp()
+
+        with self.assertRaisesRegex(ValueError, "smtp.credential_source"):
+            self.send(draft)
+
+        smtp.assert_not_called()
+
+    def test_smtp_encoding_error_does_not_disclose_password_or_block_retry(self):
+        self.add_expense()
+        draft = self.prepare()
+        with patch.dict(os.environ, {
+            "TEST_EXPENSE_SMTP_USERNAME": "sender@example.test",
+            "TEST_EXPENSE_SMTP_PASSWORD": "секрет",
+        }), patch.object(mail.smtplib, "SMTP_SSL") as connect:
+            client = connect.return_value
+            client.login.side_effect = lambda account, password: password.encode("ascii")
+            with self.assertRaisesRegex(mail.MailNotSent, "^Не удалось войти на SMTP-сервер"):
+                self.send(draft)
+
+        client.send_message.assert_not_called()
+        client.close.assert_called_once()
+        self.assertFalse(self.run_cli("preview", draft["report_id"])["requires_smtp_review"])
+
     def test_report_generation_failure_leaves_no_partial_report(self):
         self.add_expense("--description", "x" * 32768)
 

@@ -4,8 +4,9 @@ param(
     [ValidateSet('local', 'google')]
     [string]$Mode,
     [string]$GoogleFolderUrl,
-    [ValidatePattern('^[A-Z][A-Z0-9_]*$')]
-    [string]$SmtpCredentialName
+    [string]$SmtpCredentialName,
+    [ValidateSet('windows', 'env')]
+    [string]$SmtpCredentialSource
 )
 
 $ErrorActionPreference = 'Stop'
@@ -51,12 +52,25 @@ if ($Mode -eq 'local' -and -not $GoogleFolderUrl) { $GoogleFolderUrl = $oldConfi
 if (-not $SmtpCredentialName) {
     $SmtpCredentialName = if ($oldConfig.smtp.credential_name) { $oldConfig.smtp.credential_name } else { 'EXPENSE_REPORTS_SMTP' }
 }
+if (-not $SmtpCredentialSource) {
+    $SmtpCredentialSource = if ($oldConfig.smtp.credential_source) { $oldConfig.smtp.credential_source } else { 'env' }
+}
+$SmtpCredentialSource = $SmtpCredentialSource.ToLowerInvariant()
+if ($SmtpCredentialSource -eq 'env' -and $SmtpCredentialName -cnotmatch '\A[A-Z][A-Z0-9_]*\z') {
+    throw 'Для источника env используйте имя вида EXPENSE_REPORTS_SMTP.'
+}
+if ($SmtpCredentialSource -eq 'windows' -and (
+    $SmtpCredentialName -cne $SmtpCredentialName.Trim() -or $SmtpCredentialName.Contains([char]0)
+)) {
+    throw 'Укажите точное имя общей записи Windows без пробелов по краям.'
+}
 $newConfig = [ordered]@{
     mode = $Mode
     google_folder_url = $GoogleFolderUrl
     smtp = [ordered]@{
         server = $oldConfig.smtp.server
         port = $oldConfig.smtp.port
+        credential_source = $SmtpCredentialSource
         credential_name = $SmtpCredentialName
     }
 }

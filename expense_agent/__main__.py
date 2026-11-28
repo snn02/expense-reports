@@ -273,7 +273,7 @@ def report_command(args, data, config):
             raise ValueError("Вложения изменились. Подготовьте отчёт заново.")
     settings = config.get("smtp")
     mail.validate_settings(settings)
-    account, password = mail.smtp_credentials(settings.get("credential_name"))
+    account, password = mail.smtp_credentials(settings)
     message = mail.build_message(draft, folder, account)
     storage.write_json(sending, {"attempted_at": storage.moscow_now().isoformat(timespec="seconds")})
     try:

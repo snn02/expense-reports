@@ -1,4 +1,4 @@
-"""SMTP с TLS и именованными учётными данными из окружения процесса."""
+"""SMTP с TLS и именованными учётными данными."""
 
 from email.errors import HeaderParseError
 from email.headerregistry import Address
@@ -8,6 +8,8 @@ import os
 import re
 import smtplib
 import ssl
+
+from .win_credentials import read_generic as read_windows_credential
 
 
 def validate_settings(settings):
@@ -19,13 +21,22 @@ def validate_settings(settings):
         raise ValueError("Укажите порт SMTP от 1 до 65535 в smtp.port.")
 
 
-def smtp_credentials(name):
-    if not isinstance(name, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]*", name):
-        raise ValueError("Укажите имя учётных данных в smtp.credential_name, например EXPENSE_REPORTS_SMTP.")
-    username = os.environ.get(f"{name}_USERNAME")
-    password = os.environ.get(f"{name}_PASSWORD")
-    if not username or not password:
-        raise ValueError(f"Загрузите учётные данные в окружение агента: {name}_USERNAME и {name}_PASSWORD.")
+def smtp_credentials(settings):
+    source = settings.get("credential_source", "env")
+    name = settings.get("credential_name")
+    if source == "windows":
+        if not isinstance(name, str) or not name or name != name.strip() or "\0" in name:
+            raise ValueError("Укажите имя записи Windows в smtp.credential_name.")
+        username, password = read_windows_credential(name)
+    elif source == "env":
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]*", name):
+            raise ValueError("Укажите имя учётных данных в smtp.credential_name, например EXPENSE_REPORTS_SMTP.")
+        username = os.environ.get(f"{name}_USERNAME")
+        password = os.environ.get(f"{name}_PASSWORD")
+        if not username or not password:
+            raise ValueError(f"Загрузите учётные данные в окружение агента: {name}_USERNAME и {name}_PASSWORD.")
+    else:
+        raise ValueError("Укажите источник учётных данных в smtp.credential_source: windows или env.")
     return valid_address(username), password
 
 
@@ -75,7 +86,7 @@ def send_message(message, settings, account, password):
     try:
         try:
             client.login(account, password)
-        except (OSError, smtplib.SMTPException):
+        except (OSError, smtplib.SMTPException, UnicodeError):
             raise MailNotSent("Не удалось войти на SMTP-сервер. Проверьте конфигурацию и учётные данные.") from None
         try:
             refused = client.send_message(message, from_addr=account, to_addrs=[str(message["To"])])

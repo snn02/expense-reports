@@ -4,6 +4,7 @@
   "smtp": {
     "server": "",
     "port": 465,
+    "credential_source": "windows",
     "credential_name": "EXPENSE_REPORTS_SMTP"
   }
 }
