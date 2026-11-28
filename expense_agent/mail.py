@@ -36,7 +36,7 @@ def valid_address(value):
         address = Address(addr_spec=value)
         if not address.username or "." not in address.domain or address.addr_spec != value:
             raise ValueError()
-    except (HeaderParseError, ValueError, TypeError):
+    except (HeaderParseError, IndexError, ValueError, TypeError):
         raise ValueError("Некорректный почтовый адрес.") from None
     return value
 
