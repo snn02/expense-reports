@@ -233,6 +233,10 @@ class SyncPlan:
                     self.conflicts[key] = {"local": left, "google": right}
             else:
                 self.copies.append(left or right)
+        self.incoming_sent = [
+            version.record for version in self.copies
+            if spreadsheet and version.side == "google" and version.relative.startswith("sent/") and not version.error
+        ]
 
     def additional_receipts(self, version):
         record = version.record
@@ -240,7 +244,7 @@ class SyncPlan:
         return sorted(name for key, name in self.receipt_names[record["id"]].items()
                       if key not in current or (version.side == "google" and current[key] != name))
 
-    def review(self):
+    def review(self, pending):
         conflicts = []
         invalid = [version for version in self.copies if version.error]
         possible_versions = [*self.unchanged, *self.copies]
@@ -263,19 +267,46 @@ class SyncPlan:
             status = "conflicts"
         elif self.copies or self.orphan_receipts or self.missing_receipts or self.link_repairs:
             status = "review"
+        only_google = [v.details() for v in self.copies if v.side == "google"]
+        expense_ids = {
+            version.record["id"] for version in possible_versions
+            if version.relative.startswith("expenses/") and not version.error
+        }
+        pending_conflicts = []
+        unknown_expenses = []
+        draft_collisions = []
+        for manifest in self.incoming_sent:
+            if (self.roots["local"] / "reports" / manifest["report_id"] / "draft.json").is_file():
+                draft_collisions.append(manifest["report_id"])
+            for expense_id in manifest["expense_ids"]:
+                claim = {"expense_id": expense_id, "report_id": manifest["report_id"]}
+                if expense_id in pending:
+                    pending_conflicts.append({**claim, "local_report_id": pending[expense_id]})
+                if expense_id not in expense_ids:
+                    unknown_expenses.append(claim)
+        auto_import_ready = self.spreadsheet_id is not None and status == "review" and bool(only_google) and not (
+            self.orphan_receipts or self.missing_receipts or self.link_repairs or pending_conflicts or unknown_expenses
+            or draft_collisions
+        )
         return {
             "status": status, "plan_id": self.id,
+            "auto_import_ready": auto_import_ready,
             "only_local": [v.details() for v in self.copies if v.side == "local"],
-            "only_google": [v.details() for v in self.copies if v.side == "google"],
+            "only_google": only_google,
             "orphan_receipts": self.orphan_receipts,
             "missing_receipts": self.missing_receipts,
             "receipt_link_repairs": self.link_repairs,
             "conflicts": conflicts,
             "invalid_files": [{"side": version.side, **version.details()} for version in invalid],
             "sent_collisions": duplicate,
+            "pending_smtp_conflicts": pending_conflicts,
+            "unknown_sent_expenses": unknown_expenses,
+            "sent_draft_collisions": draft_collisions,
         }
 
-    def apply(self, review, choices):
+    def apply(self, review, choices, *, import_only=False):
+        if import_only and not review["auto_import_ready"]:
+            return review
         for path, side in choices.items():
             pair = self.conflicts.get(path)
             if pair is None:
@@ -307,7 +338,7 @@ class SyncPlan:
 
         unresolved_receipts = self.orphan_receipts or self.missing_receipts
         result = {"status": "review" if unresolved_receipts else "in_sync", "plan_id": self.id,
-                  "imported": 0, "resolved": [], "backups": [], "uploads": [],
+                  "imported": 0, "imported_paths": [], "resolved": [], "backups": [], "uploads": [],
                   "orphan_receipts": self.orphan_receipts, "missing_receipts": self.missing_receipts}
         backup_root = self.roots["local"] / "sync-backups" / self.id
         outgoing = self.roots["google"] / "outgoing" / self.id
@@ -322,7 +353,8 @@ class SyncPlan:
                     self.save_version(replaced, backup)
                 result["backups"].append(backup.relative_to(self.roots["local"]).as_posix())
 
-            transfers = [(version, None) for version in self.copies] + replacements
+            transfers = [(version, None) for version in self.copies if not import_only or version.side == "google"]
+            transfers.extend(replacements)
             folder_order = {folder: index for index, folder in enumerate(storage.SHARED_FILES)}
             def folder_of(transfer):
                 return transfer[0].relative.split("/", 1)[0]
@@ -341,29 +373,31 @@ class SyncPlan:
                     else:
                         self.save_version(source, self.roots["local"] / relative, replaced.sha256 if replaced else None)
                         receipts_imported = receipts_imported or folder == "receipts"
-                        result["imported"] += 1
+                        result["imported_paths"].append(relative)
                         if replaced:
                             result["resolved"].append({"path": relative, "chosen": "google"})
 
                 if expense_imports:
                     self.import_expenses(expense_imports)
-                    result["imported"] += len(expense_imports)
+                    result["imported_paths"].extend(source.relative for source, _ in expense_imports)
                     result["resolved"].extend({"path": source.relative, "chosen": "google"}
                                               for source, replaced in expense_imports if replaced)
-                    if self.tabs:
+                    if self.tabs and not import_only:
                         result["uploads"].extend(self.prepare_upload(folder, source, source.relative, outgoing)
                                                  for source, _ in expense_imports if self.additional_receipts(source))
-            if self.tabs:
+            if self.tabs and not import_only:
                 result["uploads"].extend(
                     self.prepare_upload("expenses", source, source.relative, outgoing)
                     for source in self.unchanged
                     if source.relative.casefold() in self.sheet_link_repairs
                 )
-            if receipts_imported or self.link_repairs:
+            if not import_only and (receipts_imported or self.link_repairs):
                 storage.migrate_register(self.roots["local"])
         except OSError as exc:
+            result["imported"] = len(result["imported_paths"])
             return {**result, "status": "interrupted", "warning": f"Синхронизация прервана. Выполните новую сверку. {exc}"}
 
+        result["imported"] = len(result["imported_paths"])
         if result["uploads"]:
             result["status"] = "pending_upload"
         elif result["imported"]:

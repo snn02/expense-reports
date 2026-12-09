@@ -50,9 +50,9 @@ class ExpenseAgentTests(unittest.TestCase):
         }))
         return self.enterContext(patch.object(mail, "send_message", side_effect=side_effect))
 
-    def snapshot(self, *expenses, receipts=None):
+    def snapshot(self, *expenses, receipts=None, directory="snapshot"):
         self.set_mode("google")
-        cloud = self.root / "snapshot"
+        cloud = self.root / directory
         files = {f"expenses/{record['id']}.json": json.dumps(record).encode("utf-8") for record in expenses}
         files.update(receipts or {})
         entries = []
@@ -64,8 +64,9 @@ class ExpenseAgentTests(unittest.TestCase):
         storage.write_json(cloud / "index.json", {"folder_id": "TestFolder", "files": entries})
         return cloud
 
-    def table_snapshot(self, expenses=(), sent=(), *, receipts=None, parent_id="TestFolder", id_last=False):
-        cloud = self.snapshot(receipts=receipts)
+    def table_snapshot(self, expenses=(), sent=(), *, receipts=None, parent_id="TestFolder", id_last=False,
+                       directory="snapshot"):
+        cloud = self.snapshot(receipts=receipts, directory=directory)
         index_path = cloud / "index.json"
         index = storage.read_json(index_path)
         headers = ["ID", "Дата", "Сумма, ₽", "Описание", "Проект", "Подтверждение", "Файлы подтверждений",
@@ -246,6 +247,92 @@ class ExpenseAgentTests(unittest.TestCase):
         self.assertEqual(self.run_cli("sync", "--snapshot", cloud)["status"], "in_sync")
         with self.assertRaises(ValueError):
             self.prepare()
+
+    def test_import_only_copies_google_rows_receipts_and_history_without_exporting(self):
+        local = self.add_expense()
+        expense_id = "000000abcdef"
+        report_id = "AO-20261126-12345678"
+        name = f"{expense_id}__12345678__receipt.txt"
+        rows = [[expense_id, "2026-11-25", 120, "Такси", "", "", name, "Фискальный чек"]]
+        sent = [[report_id, expense_id, "2026-11-26T12:00:00+03:00"]]
+        cloud = self.table_snapshot(rows, sent, receipts={f"receipts/{name}": b"receipt"})
+        plan = self.run_cli("sync", "--snapshot", cloud)
+        self.assertTrue(plan["auto_import_ready"])
+        self.assertNotIn(expense_id, storage.read_expense_records(self.data))
+        incoming = {item["path"] for item in plan["only_google"]}
+
+        fresh = self.table_snapshot(rows, sent, receipts={f"receipts/{name}": b"receipt"}, directory="fresh")
+        result = self.run_cli("sync", "--snapshot", fresh, "--import-only", plan["plan_id"])
+
+        self.assertEqual((result["status"], result["imported"]), ("applied", 3))
+        self.assertEqual(set(result["imported_paths"]), incoming)
+        self.assertEqual(result["uploads"], [])
+        self.assertFalse((fresh / "outgoing").exists())
+        self.assertEqual((self.data / "receipts" / name).read_bytes(), b"receipt")
+        self.assertEqual(storage.load_reported(self.data), {expense_id: report_id})
+        verified = self.run_cli("sync", "--snapshot", fresh)
+        self.assertEqual(verified["only_google"], [])
+        self.assertEqual([item["path"] for item in verified["only_local"]], [f"expenses/{local['id']}.json"])
+
+    def test_import_only_rejects_a_stale_plan_and_rechecks_afterward(self):
+        row = ["000000abcdef", "2026-11-25", 120, "Такси"]
+        cloud = self.table_snapshot([row])
+        initial = self.run_cli("sync", "--snapshot", cloud)
+        self.assertTrue(initial["auto_import_ready"])
+        fresh = self.table_snapshot([[*row[:2], 125, row[3]]], directory="fresh")
+
+        stale = self.run_cli("sync", "--snapshot", fresh, "--import-only", initial["plan_id"])
+
+        self.assertEqual(stale["status"], "stale")
+        self.assertTrue(stale["auto_import_ready"])
+        self.assertFalse((self.data / storage.EXPENSE_REGISTER).exists())
+        self.assertEqual(self.run_cli("sync", "--snapshot", fresh, "--import-only", stale["plan_id"])["imported"], 1)
+
+    def test_import_only_stops_the_whole_plan_for_conflicts_and_receipt_problems(self):
+        local = self.add_expense()
+        other = ["000000abcdef", "2026-11-25", 120, "Такси"]
+        path = f"receipts/{other[0]}__12345678__receipt.txt"
+        scenarios = [
+            ("conflicts", [[local["id"], "2026-11-25", 200, "Metro"], other], {}),
+            ("missing_receipts", [[*other, "", "", Path(path).name, "Фискальный чек"]], {}),
+            ("invalid_files", [[*other, "", "", Path(path).name, "Фискальный чек"]], {path: b""}),
+            ("receipt_link_repairs", [other], {path: b"content"}),
+            ("orphan_receipts", [other], {"receipts/111111abcdef__12345678__orphan.txt": b"content"}),
+        ]
+        for field, rows, receipts in scenarios:
+            with self.subTest(field=field):
+                cloud = self.table_snapshot(rows, receipts=receipts, directory=field)
+                plan = self.run_cli("sync", "--snapshot", cloud)
+                self.assertFalse(plan["auto_import_ready"])
+                self.assertTrue(plan[field])
+                blocked = self.run_cli("sync", "--snapshot", cloud, "--import-only", plan["plan_id"])
+                self.assertFalse(blocked["auto_import_ready"])
+                self.assertEqual(set(storage.read_expense_records(self.data)), {local["id"]})
+                self.assertFalse((self.data / "receipts" / Path(path).name).exists())
+
+    def test_import_only_defers_ambiguous_sent_history(self):
+        local = self.add_expense()
+        draft = self.prepare()
+        storage.write_json(Path(draft["folder"]) / "sending.json", {})
+        other = self.add_expense()
+        rows = [[entry["id"], "2026-11-25", 120, "Metro"] for entry in (local, other)]
+        timestamp = "2026-11-26T12:00:00+03:00"
+        report_id = "AO-20261126-12345678"
+        scenarios = [
+            ("pending_smtp_conflicts", [[report_id, local["id"], timestamp]]),
+            ("sent_collisions", [[report_id, local["id"], timestamp],
+                                 ["AO-20261126-abcdef12", local["id"], timestamp]]),
+            ("unknown_sent_expenses", [[report_id, "000000abcdef", timestamp]]),
+            ("sent_draft_collisions", [[draft["report_id"], other["id"], timestamp]]),
+        ]
+        for field, sent in scenarios:
+            with self.subTest(field=field):
+                cloud = self.table_snapshot(rows, sent)
+                plan = self.run_cli("sync", "--snapshot", cloud)
+                self.assertFalse(plan["auto_import_ready"])
+                self.assertTrue(plan[field])
+                self.run_cli("sync", "--snapshot", cloud, "--import-only", plan["plan_id"])
+                self.assertEqual(storage.load_reported(self.data), {})
 
     def test_sheet_sync_rejects_wrong_spreadsheet_and_duplicate_ids(self):
         row = ["a" * 32, "2026-11-25", 120, "Metro"]

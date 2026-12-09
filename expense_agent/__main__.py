@@ -63,7 +63,10 @@ def arguments():
     sync = commands.add_parser("sync", help="сверить локальный реестр и Google Таблицу")
     sync.add_argument("--legacy-drive", action="store_true", help="импортировать прежние JSON, оставляя файлы Drive без изменений")
     sync.add_argument("--snapshot", type=Path, metavar="DIR", help="локальный снимок, полученный через коннектор")
-    sync.add_argument("--apply", metavar="PLAN_ID", help="применить согласованный план сверки")
+    sync_action = sync.add_mutually_exclusive_group()
+    sync_action.add_argument("--apply", metavar="PLAN_ID", help="применить согласованный план сверки")
+    sync_action.add_argument("--import-only", metavar="PLAN_ID",
+                             help="принять только новые данные Google по безопасному плану")
     sync.add_argument("--use-local", metavar="PATH", action="append", default=[], help="выбрать локальную версию конфликта")
     sync.add_argument("--use-google", metavar="PATH", action="append", default=[], help="выбрать версию из Google")
     commands.add_parser("migrate", help="подготовить expenses.yaml и обновить ссылки на файлы")
@@ -72,6 +75,8 @@ def arguments():
         sync.error("--use-local и --use-google требуют --apply PLAN_ID")
     if args.command == "sync" and args.apply and args.snapshot is None:
         sync.error("--apply требует актуальный --snapshot DIR")
+    if args.command == "sync" and args.import_only and (args.snapshot is None or args.legacy_drive):
+        sync.error("--import-only требует актуальный --snapshot DIR для Google Таблицы")
     return args
 
 
@@ -121,11 +126,15 @@ def sync_command(data, config, request):
     if cloud == data or data in cloud.parents or cloud in data.parents:
         raise ValueError("Поместите временный снимок коннектора за пределами data/.")
     plan = synchronization.SyncPlan(data, cloud, folder[1], spreadsheet=not request.legacy_drive)
-    review = {"mode": "google", **plan.review()}
-    if not request.apply:
+    pending = pending_sends(data, {}) if plan.incoming_sent else {}
+    review = {"mode": "google", **plan.review(pending)}
+    plan_id = request.import_only or request.apply
+    if not plan_id:
         return review
-    if request.apply != plan.id:
-        return {**review, "status": "stale", "warning": "Хранилища изменились после сверки. Согласуйте новый план."}
+    if plan_id != plan.id:
+        return {**review, "status": "stale", "warning": "Хранилища изменились после сверки. Проверьте новый план."}
+    if request.import_only:
+        return {"mode": "google", **plan.apply(review, {}, import_only=True)}
     choices = {}
     for side, paths in (("local", request.use_local), ("google", request.use_google)):
         for path in paths:
