@@ -56,6 +56,8 @@ def build_message(draft, folder, account):
     message = EmailMessage()
     message["From"] = valid_address(account)
     message["To"] = valid_address(draft["to"])
+    if draft.get("cc"):
+        message["Cc"] = ", ".join(valid_address(address) for address in draft["cc"])
     message["Subject"] = draft["subject"]
     message["Message-ID"] = f"<{draft['report_id']}@{account.rsplit('@', 1)[1]}>"
     message.set_content(draft["body"])
@@ -73,10 +75,20 @@ class MailNotSent(RuntimeError):
 
 
 class MailUncertain(RuntimeError):
-    """Соединение прервалось в момент передачи письма."""
+    """Передача требует сверки с получателями до любого повтора."""
+
+    def __init__(self, message, *, state="unknown", refused_indices=None):
+        super().__init__(message)
+        self.details = {"state": state, "requires_smtp_review": True}
+        if refused_indices is not None:
+            self.details["refused_indices"] = refused_indices
+
 
 
 def send_message(message, settings, account, password):
+    recipients = list(dict.fromkeys(
+        address.addr_spec for field in ("To", "Cc") if field in message for address in message[field].addresses
+    ))
     try:
         client = smtplib.SMTP_SSL(
             settings["server"], settings["port"], timeout=30, context=ssl.create_default_context(),
@@ -89,13 +101,16 @@ def send_message(message, settings, account, password):
         except (OSError, smtplib.SMTPException, UnicodeError):
             raise MailNotSent("Не удалось войти на SMTP-сервер. Проверьте конфигурацию и учётные данные.") from None
         try:
-            refused = client.send_message(message, from_addr=account, to_addrs=[str(message["To"])])
+            refused = client.send_message(message, from_addr=account, to_addrs=recipients)
         except (smtplib.SMTPSenderRefused, smtplib.SMTPRecipientsRefused, smtplib.SMTPDataError,
                 smtplib.SMTPNotSupportedError, smtplib.SMTPHeloError):
             raise MailNotSent("SMTP-сервер отклонил письмо.") from None
         except (OSError, smtplib.SMTPException):
             raise MailUncertain("SMTP не подтвердил результат. Проверьте письмо у получателя перед повтором.") from None
         if refused:
+            if len(refused) < len(recipients):
+                raise MailUncertain("SMTP принял письмо только для части адресатов. Сверьте доставку каждому.",
+                                    state="partial")
             raise MailNotSent("SMTP-сервер отклонил получателя.")
     finally:
         # Принятие ответа на DATA уже известно, даже если закрытие сокета даст сбой.

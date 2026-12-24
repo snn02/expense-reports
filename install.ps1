@@ -74,6 +74,9 @@ $newConfig = [ordered]@{
         credential_name = $SmtpCredentialName
     }
 }
+if ($oldConfig.PSObject.Properties['agent_mail']) {
+    $newConfig['agent_mail'] = $oldConfig.agent_mail
+}
 $temporary = Join-Path $projectRoot ('.config-' + [guid]::NewGuid().ToString('N') + '.tmp')
 try {
     [IO.File]::WriteAllText($temporary, ($newConfig | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))

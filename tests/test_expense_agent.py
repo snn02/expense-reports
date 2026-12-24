@@ -563,6 +563,64 @@ class ExpenseAgentTests(unittest.TestCase):
         smtp.assert_not_called()
         self.assertFalse(self.run_cli("preview", draft["report_id"])["requires_smtp_review"])
 
+    def test_agent_mail_unavailable_never_falls_back_to_smtp(self):
+        self.add_expense("--file", self.receipt)
+        draft = self.prepare()
+        config = storage.read_json(self.config)
+        config["agent_mail"] = {"account": "demo", "runtime": str(self.root / "missing")}
+        storage.write_json(self.config, config)
+        with patch.object(mail, "smtp_credentials") as credentials, patch.object(mail, "send_message") as send:
+            with self.assertRaises(mail.MailNotSent):
+                self.send(draft)
+            credentials.assert_not_called()
+            send.assert_not_called()
+        self.assertFalse((Path(draft["folder"]) / "sending.json").exists())
+        self.assertEqual(storage.load_reported(self.data), {})
+
+    def test_agent_mail_rechecks_receipt_after_preflight(self):
+        self.add_expense("--file", self.receipt)
+        draft = self.prepare()
+        config = storage.read_json(self.config)
+        config["agent_mail"] = {"account": "demo"}
+        storage.write_json(self.config, config)
+
+        def preflight(settings, message, folder, *, confirm):
+            self.assertFalse(confirm)
+            (folder / message["attachments"][1]).write_bytes(b"changed")
+            return {"sent": False}
+
+        with patch.object(app.agent_mail_client, "deliver", side_effect=preflight) as client:
+            with self.assertRaisesRegex(ValueError, "Вложения изменились"):
+                self.send(draft)
+            client.assert_called_once()
+        self.assertFalse((Path(draft["folder"]) / "sending.json").exists())
+
+    def test_agent_mail_preview_and_confirm_keep_report_history_consistent(self):
+        self.add_expense("--file", self.receipt)
+        draft = self.prepare()
+        config = storage.read_json(self.config)
+        config["agent_mail"] = {"account": "work"}
+        storage.write_json(self.config, config)
+        with patch.object(app.agent_mail_client, "deliver", return_value={"from": "sender@example.test"}) as client:
+            preview = self.run_cli("preview", draft["report_id"], "--cc", "copy@example.test")
+            self.assertEqual(preview["from"], "sender@example.test")
+            self.assertFalse(preview["sent"])
+            self.assertEqual(client.call_args.args[1]["cc"], ["copy@example.test"])
+            self.assertFalse(client.call_args.kwargs["confirm"])
+            self.assertFalse((Path(draft["folder"]) / "sending.json").exists())
+
+            client.side_effect = [{"sent": False}, mail.MailUncertain("SMTP partial")]
+            with self.assertRaises(mail.MailUncertain):
+                self.send(draft)
+            self.assertTrue(client.call_args.kwargs["confirm"])
+            calls = client.call_count
+            with self.assertRaisesRegex(ValueError, "Предыдущая попытка"):
+                self.send(draft)
+            self.assertEqual(client.call_count, calls)
+
+        self.assertEqual(storage.load_reported(self.data), {})
+        self.assertTrue(self.run_cli("preview", draft["report_id"])["requires_smtp_review"])
+
     def test_windows_credentials_are_read_only_for_the_first_confirmed_send(self):
         config = storage.read_json(self.config)
         config["smtp"]["credential_source"] = "windows"

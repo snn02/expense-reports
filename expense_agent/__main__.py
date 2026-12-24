@@ -11,7 +11,7 @@ from urllib.parse import unquote, urlsplit
 from urllib.request import Request, urlopen
 import uuid
 
-from . import google_sheets, mail, report, storage, synchronization
+from . import agent_mail_client, google_sheets, mail, report, storage, synchronization
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -55,6 +55,9 @@ def arguments():
         command.add_argument("report_id")
         if name == "preview":
             command.add_argument("--to", help="указать адрес в черновике")
+            copies = command.add_mutually_exclusive_group()
+            copies.add_argument("--cc", action="append", help="заменить список копий (можно повторять)")
+            copies.add_argument("--clear-cc", action="store_const", const=[], dest="cc", help="убрать все копии")
         else:
             command.add_argument("--confirm", required=True, action="store_true")
     resolve = commands.add_parser("resolve-send", help="зафиксировать проверенный вручную результат SMTP")
@@ -223,6 +226,21 @@ def public_draft(draft):
     return {key: value for key, value in draft.items() if key not in {"attachment_hashes", "source_hash"}}
 
 
+def check_attachments(folder, draft):
+    names = draft.get("attachments")
+    hashes = draft.get("attachment_hashes")
+    if (not isinstance(names, list) or not names or names[0] != f"{draft['report_id']}.xlsx"
+            or not isinstance(hashes, dict) or len(names) != len(hashes)
+            or any(not isinstance(n, str) or not n or n in (".", "..") or Path(n).name != n or ":" in n
+                   for n in names)
+            or set(names) != set(hashes)):
+        raise ValueError("Состав вложений изменился. Подготовьте отчёт заново.")
+    for name in names:
+        path = folder / name
+        if path.is_symlink() or not path.is_file() or storage.file_hash(path) != hashes[name]:
+            raise ValueError("Вложения изменились. Подготовьте отчёт заново.")
+
+
 def write_sent(data, draft):
     manifest = {
         "report_id": draft["report_id"], "expense_ids": draft["expense_ids"],
@@ -248,12 +266,30 @@ def report_command(args, data, config):
         storage.parse_sent(storage.read_json(sent_path), args.report_id)
     sending = folder / "sending.json"
     if args.command == "preview":
-        if args.to:
+        if args.to is not None or args.cc is not None:
             if already_sent or sending.exists():
                 raise ValueError("Адрес можно изменить в черновике до попытки отправки.")
-            draft["to"] = mail.valid_address(args.to)
+            if args.to is not None:
+                draft["to"] = mail.valid_address(args.to)
+            if args.cc is not None:
+                draft["cc"] = [mail.valid_address(address) for address in args.cc]
+        preview = public_draft(draft)
+        preview.setdefault("cc", [])
+        preview["period_from"] = draft["from"]
+        if "agent_mail" in config:
+            preview["from"] = None
+        if sending.exists() and not already_sent:
+            attempt = storage.read_json(sending)
+            preview["state"] = attempt.get("state", "unknown")
+            if "refused_indices" in attempt:
+                preview["refused_indices"] = attempt["refused_indices"]
+        if "agent_mail" in config and draft["to"] and not already_sent and not sending.exists():
+            check_attachments(folder, draft)
+            delivery = agent_mail_client.deliver(config["agent_mail"], draft, folder, confirm=False)
+            preview["from"] = delivery["from"]
+        if args.to is not None or args.cc is not None:
             storage.write_json(path, draft)
-        return {**public_draft(draft), "folder": str(folder), "sent": already_sent,
+        return {**preview, "folder": str(folder), "sent": already_sent,
                 "requires_smtp_review": sending.exists() and not already_sent}
     if already_sent:
         return {"report_id": args.report_id, "sent": True, "already_sent": True}
@@ -261,6 +297,8 @@ def report_command(args, data, config):
         if not sending.is_file():
             raise ValueError("Нет попытки отправки, требующей проверки.")
         if args.outcome == "not-sent":
+            if storage.read_json(sending).get("state") == "partial":
+                raise ValueError("Часть адресатов уже принята SMTP. Сверьте доставку и не повторяйте весь отчёт.")
             sending.unlink()
             return {"report_id": args.report_id, "sent": False}
     elif sending.exists():
@@ -277,16 +315,26 @@ def report_command(args, data, config):
     if not draft["to"]:
         raise ValueError("Для отправки сначала укажите адрес получателя в черновике.")
     report.check_sources(data, draft, storage.load_expenses(data))
-    for name in draft["attachments"]:
-        if Path(name).name != name or storage.file_hash(folder / name) != draft["attachment_hashes"][name]:
-            raise ValueError("Вложения изменились. Подготовьте отчёт заново.")
-    settings = config.get("smtp")
-    mail.validate_settings(settings)
-    account, password = mail.smtp_credentials(settings)
-    message = mail.build_message(draft, folder, account)
-    storage.write_json(sending, {"attempted_at": storage.moscow_now().isoformat(timespec="seconds")})
+    check_attachments(folder, draft)
+    if "agent_mail" in config:
+        agent_mail_client.deliver(config["agent_mail"], draft, folder, confirm=False)
+        # Recheck the approved copies after the preview subprocess has returned.
+        check_attachments(folder, draft)
+    else:
+        settings = config.get("smtp")
+        mail.validate_settings(settings)
+        account, password = mail.smtp_credentials(settings)
+        message = mail.build_message(draft, folder, account)
+    attempt = {"attempted_at": storage.moscow_now().isoformat(timespec="seconds")}
+    storage.write_json(sending, attempt)
     try:
-        mail.send_message(message, settings, account, password)
+        if "agent_mail" in config:
+            agent_mail_client.deliver(config["agent_mail"], draft, folder, confirm=True)
+        else:
+            mail.send_message(message, settings, account, password)
+    except mail.MailUncertain as exc:
+        storage.write_json(sending, {**attempt, **exc.details})
+        raise
     except mail.MailNotSent:
         sending.unlink(missing_ok=True)
         raise
@@ -360,7 +408,10 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8")
     try:
         result = run(arguments())
-    except (ValueError, KeyError, TypeError, OSError, mail.MailNotSent, mail.MailUncertain) as exc:
+    except mail.MailUncertain as exc:
+        print(json.dumps({"error": str(exc), **exc.details}, ensure_ascii=False))
+        return 1
+    except (ValueError, KeyError, TypeError, OSError, mail.MailNotSent) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False))
         return 1
     print(json.dumps(result, ensure_ascii=False, indent=2))
